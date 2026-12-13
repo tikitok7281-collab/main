@@ -1,6 +1,7 @@
 import os
 import asyncio
 import sqlite3
+import shutil
 import logging
 import hashlib
 import time
@@ -424,6 +425,9 @@ logging.basicConfig(
     handlers=_log_handlers,
 )
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+_BACKUP_DIR = os.path.join(_BASE_DIR, "backups")
+_USER_REGISTRY_PATH = os.path.join(_BASE_DIR, "users_registry.json")
+_BACKUP_INTERVAL = 12 * 60 * 60
 # Поддержка обоих имён БД при переносе в репозиторий
 for _cand in ["games (3).db", "games.db", "games.sqlite", "bot.db"]:
     _p = os.path.join(_BASE_DIR, _cand)
@@ -602,6 +606,77 @@ def db(q, p=()):
     c = _get_conn()
     cur = c.cursor(); cur.execute(q, p); r = cur.fetchall(); c.commit(); return r
 
+
+
+def create_database_backup():
+    """Создаёт согласованную SQLite-копию, включая незаписанные WAL-транзакции."""
+    os.makedirs(_BACKUP_DIR, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_path = os.path.join(_BACKUP_DIR, f"database_{stamp}.sqlite3")
+    source = _get_conn()
+    target = sqlite3.connect(backup_path)
+    try:
+        source.backup(target)
+        target.execute("PRAGMA integrity_check")
+        target.commit()
+    except Exception:
+        target.close()
+        try:
+            os.remove(backup_path)
+        except OSError:
+            pass
+        raise
+    else:
+        target.close()
+
+    # Храним последние 30 резервных копий.
+    backups = sorted(
+        os.path.join(_BACKUP_DIR, name)
+        for name in os.listdir(_BACKUP_DIR)
+        if name.startswith("database_") and name.endswith(".sqlite3")
+    )
+    for old_path in backups[:-30]:
+        try:
+            os.remove(old_path)
+        except OSError:
+            logging.warning("Не удалось удалить старый бэкап: %s", old_path)
+
+    _save_user_registry()
+    logging.info("Резервная копия БД создана: %s", backup_path)
+    return backup_path
+
+
+async def _database_backup_job(context):
+    """Создаёт копию SQLite и отправляет её главному администратору в личку."""
+    if not ADMIN_ID:
+        logging.error("Бэкап создан, но не отправлен: ADMIN_ID не задан в настройках хостинга/.env")
+        try:
+            create_database_backup()
+        except Exception:
+            logging.exception("Ошибка автоматического бэкапа базы данных")
+        return
+
+    backup_path = None
+    try:
+        backup_path = create_database_backup()
+        with open(backup_path, "rb") as backup_file:
+            await context.bot.send_document(
+                chat_id=ADMIN_ID,
+                document=backup_file,
+                filename=os.path.basename(backup_path),
+                caption=(
+                    "🗄 Резервная копия базы данных создана автоматически.\\n"
+                    "Периодичность: каждые 12 часов."
+                ),
+            )
+        logging.info("Резервная копия отправлена главному администратору (ID=%s)", ADMIN_ID)
+    except Exception:
+        logging.exception(
+            "Не удалось создать или отправить резервную копию главному администратору. "
+            "Проверьте, что администратор хотя бы раз нажал /start в боте."
+        )
+
+
 def st(ctx, v=None):
     if v is not None: ctx.user_data["s"] = v
     return ctx.user_data.get("s", S_IDLE)
@@ -630,8 +705,74 @@ def get_admin_level(uid):
     _admin_cache[uid] = (level, now)
     return level
 
+def _save_user_registry():
+    """Сохраняет пользователей отдельно от SQLite, чтобы восстановить их после пересоздания БД."""
+    try:
+        rows = db("SELECT user_id, username, first_name, premium, created_at FROM users")
+        registry = {}
+        if os.path.isfile(_USER_REGISTRY_PATH):
+            try:
+                with open(_USER_REGISTRY_PATH, "r", encoding="utf-8") as f:
+                    registry = json.load(f)
+            except (OSError, ValueError):
+                logging.exception("Не удалось прочитать реестр пользователей")
+        for uid, username, first_name, premium, created_at in rows:
+            registry[str(uid)] = {
+                "user_id": uid,
+                "username": username or "",
+                "first_name": first_name or "",
+                "premium": int(premium or 0),
+                "created_at": created_at,
+            }
+        tmp = _USER_REGISTRY_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(registry, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, _USER_REGISTRY_PATH)
+    except Exception:
+        logging.exception("Не удалось сохранить отдельный реестр пользователей")
+
+
+def restore_user_registry():
+    """Возвращает пользователей из отдельного JSON-реестра в новую/очищенную БД."""
+    if not os.path.isfile(_USER_REGISTRY_PATH):
+        return 0
+    try:
+        with open(_USER_REGISTRY_PATH, "r", encoding="utf-8") as f:
+            registry = json.load(f)
+        restored = 0
+        for item in registry.values():
+            if not isinstance(item, dict) or not item.get("user_id"):
+                continue
+            db(
+                """INSERT INTO users (user_id, username, first_name, premium, created_at)
+                   VALUES (?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
+                   ON CONFLICT(user_id) DO UPDATE SET
+                     username=CASE WHEN excluded.username!='' THEN excluded.username ELSE users.username END,
+                     first_name=CASE WHEN excluded.first_name!='' THEN excluded.first_name ELSE users.first_name END,
+                     premium=MAX(users.premium, excluded.premium)""",
+                (int(item["user_id"]), item.get("username", ""), item.get("first_name", ""),
+                 int(item.get("premium", 0)), item.get("created_at")),
+            )
+            restored += 1
+        logging.info("Восстановлено пользователей из реестра: %s", restored)
+        return restored
+    except Exception:
+        logging.exception("Не удалось восстановить реестр пользователей")
+        return 0
+
+
 def track(uid, un, fn):
-    db("INSERT OR IGNORE INTO users (user_id,username,first_name,premium) VALUES (?,?,?,0)", (uid, un or "", fn or ""))
+    db(
+        """INSERT INTO users (user_id,username,first_name,premium)
+           VALUES (?,?,?,0)
+           ON CONFLICT(user_id) DO UPDATE SET
+             username=CASE WHEN excluded.username!='' THEN excluded.username ELSE users.username END,
+             first_name=CASE WHEN excluded.first_name!='' THEN excluded.first_name ELSE users.first_name END""",
+        (uid, un or "", fn or ""),
+    )
+    _save_user_registry()
 
 def get_users(): return db("SELECT user_id FROM users")
 
@@ -3241,6 +3382,12 @@ def main():
     if not ADMIN_ID:
         logging.warning("ADMIN_ID=0 — админ-проверки будут падать, укажи ADMIN_ID в .env")
     init_db()
+    restore_user_registry()
+    # Зафиксируем текущее состояние до запуска бота и далее каждые 12 часов.
+    try:
+        create_database_backup()
+    except Exception:
+        logging.exception("Не удалось создать стартовый бэкап БД")
     app = Application.builder().token(BOT_TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
@@ -3301,6 +3448,7 @@ def main():
             except Exception as e:
                 logging.warning(f"scheduled_tick: {e}")
         jq.run_repeating(_scheduled_tick, interval=30, first=20)
+        jq.run_repeating(_database_backup_job, interval=_BACKUP_INTERVAL, first=_BACKUP_INTERVAL)
 
         async def _post_init_reschedule(application):
             try:
@@ -3322,6 +3470,14 @@ def main():
                 except Exception as e:
                     logging.warning(f"scheduler scheduled_due: {e}")
                 FLOOD.cleanup()
+                # Бэкап каждые 12 часов даже если JobQueue недоступен.
+                last_backup = getattr(_fallback_scheduler, "_last_backup", time.time())
+                if time.time() - last_backup >= _BACKUP_INTERVAL:
+                    try:
+                        await _database_backup_job(_types.SimpleNamespace(bot=app.bot))
+                    except Exception:
+                        logging.exception("Ошибка резервного копирования/отправки БД")
+                    _fallback_scheduler._last_backup = time.time()
                 await asyncio.sleep(30)
 
         async def _post_init(application):
