@@ -425,17 +425,35 @@ logging.basicConfig(
     handlers=_log_handlers,
 )
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-_BACKUP_DIR = os.path.join(_BASE_DIR, "backups")
+_BACKUP_DIR = (os.getenv("BACKUP_DIR") or "").strip() or os.path.join(_BASE_DIR, "backups")
+_BACKUP_STATE_PATH = os.path.join(_BACKUP_DIR, "backup_state.json")
 _USER_REGISTRY_PATH = os.path.join(_BASE_DIR, "users_registry.json")
-_BACKUP_INTERVAL = 12 * 60 * 60
+try:
+    _BACKUP_INTERVAL = int(float(os.getenv("BACKUP_INTERVAL_HOURS") or 12) * 3600)
+except ValueError:
+    _BACKUP_INTERVAL = 12 * 60 * 60
+_BACKUP_INTERVAL = max(600, _BACKUP_INTERVAL)
 # Поддержка обоих имён БД при переносе в репозиторий
-for _cand in ["games (3).db", "games.db", "games.sqlite", "bot.db"]:
-    _p = os.path.join(_BASE_DIR, _cand)
-    if os.path.exists(_p):
-        DB_PATH = _p
-        break
+_ENV_DB_PATH = (os.getenv("DB_PATH") or "").strip()
+if _ENV_DB_PATH:
+    # Путь к БД задан явно (например, на постоянном диске хостинга)
+    DB_PATH = _ENV_DB_PATH
+    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
 else:
-    DB_PATH = os.path.join(_BASE_DIR, "games (3).db")
+    for _cand in ["games (3).db", "games.db", "games.sqlite", "bot.db"]:
+        _p = os.path.join(_BASE_DIR, _cand)
+        if os.path.exists(_p):
+            DB_PATH = _p
+            break
+    else:
+        DB_PATH = os.path.join(_BASE_DIR, "games (3).db")
+
+# Куда слать бэкапы кроме главного админа: приватный канал/группа, где бот админ (BACKUP_CHAT_ID=-100...)
+try:
+    BACKUP_CHAT_ID = int((os.getenv("BACKUP_CHAT_ID") or "0").strip())
+except ValueError:
+    BACKUP_CHAT_ID = 0
+_PIN_IN_DM = (os.getenv("BACKUP_PIN_DM") or "1").strip() != "0"
 
 class FloodControl:
     def __init__(self):
@@ -469,8 +487,9 @@ class FloodControl:
         for d in (self._user_ts, self._user_cb_ts):
             stale = [k for k, v in d.items() if now - v > 300]
             for k in stale: del d[k]
-        empty = [k for k, v in self._start_flood.items() if not v]
-        for k in empty: del self._start_flood[k]
+        for k in list(self._start_flood):
+            self._start_flood[k] = [t for t in self._start_flood[k] if now - t < 60]
+            if not self._start_flood[k]: del self._start_flood[k]
 
     async def cleanup_async(self):
         self.cleanup()
@@ -608,11 +627,66 @@ def db(q, p=()):
 
 
 
+# ─── Бэкапы / восстановление ───────────────────────────────
+
+def _state_get():
+    try:
+        with open(_BACKUP_STATE_PATH, "r", encoding="utf-8") as f:
+            d = json.load(f)
+            return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _state_update(**kw):
+    try:
+        os.makedirs(_BACKUP_DIR, exist_ok=True)
+        d = _state_get(); d.update(kw)
+        tmp = _BACKUP_STATE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        os.replace(tmp, _BACKUP_STATE_PATH)
+    except Exception:
+        logging.exception("Не удалось сохранить состояние бэкапов")
+
+
+def _first_backup_delay():
+    """Через сколько секунд после старта слать бэкап, чтобы рестарты хостинга не сбивали цикл."""
+    left = _BACKUP_INTERVAL - (time.time() - float(_state_get().get("last_sent", 0) or 0))
+    return max(15, int(left))
+
+
+def _backup_targets():
+    t = []
+    for x in (ADMIN_ID, BACKUP_CHAT_ID):
+        if x and x not in t:
+            t.append(x)
+    return t
+
+
+def _db_is_blank():
+    """БД пустая по ключевому контенту (нет ни файлов, ни каналов) — признак потери данных."""
+    try:
+        r = db("SELECT (SELECT COUNT(*) FROM games), (SELECT COUNT(*) FROM channels)")[0]
+        return r[0] == 0 and r[1] == 0
+    except Exception:
+        return False
+
+
+def _db_looks_lost():
+    """True если юзеров стало заметно меньше, чем при последнем нормальном бэкапе (защита от затирания хорошей копии пустой)."""
+    n = db("SELECT COUNT(*) FROM users")[0][0]
+    known = int(_state_get().get("users", 0) or 0)
+    return (known >= 20 and n < known * 0.5), n, known
+
+
 def create_database_backup():
-    """Создаёт согласованную SQLite-копию, включая незаписанные WAL-транзакции."""
+    """Создаёт согласованную SQLite-копию (с учётом WAL). Подозрительно пустую БД НЕ пускает в ротацию."""
     os.makedirs(_BACKUP_DIR, exist_ok=True)
+    lost, n_users, _known = _db_looks_lost()
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    backup_path = os.path.join(_BACKUP_DIR, f"database_{stamp}.sqlite3")
+    prefix = "suspect_" if lost else "database_"
+    backup_path = os.path.join(_BACKUP_DIR, f"{prefix}{stamp}.sqlite3")
     source = _get_conn()
     target = sqlite3.connect(backup_path)
     try:
@@ -629,52 +703,240 @@ def create_database_backup():
     else:
         target.close()
 
-    # Храним последние 30 резервных копий.
-    backups = sorted(
-        os.path.join(_BACKUP_DIR, name)
-        for name in os.listdir(_BACKUP_DIR)
-        if name.startswith("database_") and name.endswith(".sqlite3")
-    )
-    for old_path in backups[:-30]:
-        try:
-            os.remove(old_path)
-        except OSError:
-            logging.warning("Не удалось удалить старый бэкап: %s", old_path)
+    # Храним 30 нормальных копий и 3 «подозрительных»
+    for pref, keep in (("database_", 30), ("suspect_", 3)):
+        files = sorted(
+            os.path.join(_BACKUP_DIR, name) for name in os.listdir(_BACKUP_DIR)
+            if name.startswith(pref) and name.endswith(".sqlite3")
+        )
+        for old_path in files[:-keep]:
+            try:
+                os.remove(old_path)
+            except OSError:
+                logging.warning("Не удалось удалить старый бэкап: %s", old_path)
 
-    _save_user_registry()
+    if not lost:
+        _state_update(users=n_users)
+        _save_user_registry(force=True)
+    else:
+        logging.error("БД выглядит потерянной (юзеров %s) — копия сохранена как suspect_, ротация хороших бэкапов не тронута", n_users)
     logging.info("Резервная копия БД создана: %s", backup_path)
     return backup_path
 
 
-async def _database_backup_job(context):
-    """Создаёт копию SQLite и отправляет её главному администратору в личку."""
-    if not ADMIN_ID:
-        logging.error("Бэкап создан, но не отправлен: ADMIN_ID не задан в настройках хостинга/.env")
-        try:
-            create_database_backup()
-        except Exception:
-            logging.exception("Ошибка автоматического бэкапа базы данных")
-        return
+_last_snap = 0.0
 
-    backup_path = None
+def safety_snapshot(tag):
+    """Быстрая копия БД перед опасным действием (удаление файла/канала). Не чаще раза в 5 минут, хранится 10 последних."""
+    global _last_snap
+    if time.time() - _last_snap < 300:
+        return
+    _last_snap = time.time()
     try:
-        backup_path = create_database_backup()
-        with open(backup_path, "rb") as backup_file:
-            await context.bot.send_document(
-                chat_id=ADMIN_ID,
-                document=backup_file,
-                filename=os.path.basename(backup_path),
-                caption=(
-                    "🗄 Резервная копия базы данных создана автоматически.\\n"
-                    "Периодичность: каждые 12 часов."
-                ),
-            )
-        logging.info("Резервная копия отправлена главному администратору (ID=%s)", ADMIN_ID)
+        os.makedirs(_BACKUP_DIR, exist_ok=True)
+        path = os.path.join(_BACKUP_DIR, f"predel_{tag}_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.sqlite3")
+        t = sqlite3.connect(path)
+        try:
+            _get_conn().backup(t)
+        finally:
+            t.close()
+        olds = sorted(n for n in os.listdir(_BACKUP_DIR) if n.startswith("predel_"))
+        for n in olds[:-10]:
+            os.remove(os.path.join(_BACKUP_DIR, n))
     except Exception:
-        logging.exception(
-            "Не удалось создать или отправить резервную копию главному администратору. "
-            "Проверьте, что администратор хотя бы раз нажал /start в боте."
-        )
+        logging.exception("Не удалось сделать снапшот перед удалением")
+
+
+def _prepare_for_send(path):
+    """Если файл большой — сжимаем (лимит скачивания ботом 20 МБ, отправки 50 МБ)."""
+    import gzip
+    if os.path.getsize(path) <= 15 * 1024 * 1024:
+        return path
+    gz = path + ".gz"
+    with open(path, "rb") as fi, gzip.open(gz, "wb", compresslevel=6) as fo:
+        shutil.copyfileobj(fi, fo)
+    return gz
+
+
+def _extract_if_gz(path):
+    import gzip
+    if not path.endswith(".gz"):
+        return path
+    out = path[:-3]
+    with gzip.open(path, "rb") as fi, open(out, "wb") as fo:
+        shutil.copyfileobj(fi, fo)
+    return out
+
+
+def _validate_sqlite(path):
+    """Проверяет файл БД. Возвращает {'users':N,'games':M} или None."""
+    try:
+        c = sqlite3.connect(path)
+        try:
+            if c.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                return None
+            tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "users" not in tables:
+                return None
+            return {
+                "users": c.execute("SELECT COUNT(*) FROM users").fetchone()[0],
+                "games": c.execute("SELECT COUNT(*) FROM games").fetchone()[0] if "games" in tables else 0,
+            }
+        finally:
+            c.close()
+    except sqlite3.Error:
+        return None
+
+
+def _install_db_file(src_path):
+    """Заменяет рабочую БД файлом src_path. Перед этим кладёт копию текущей в pre_restore_*."""
+    global _conn
+    os.makedirs(_BACKUP_DIR, exist_ok=True)
+    if _conn is not None:
+        try:
+            pre = os.path.join(_BACKUP_DIR, f"pre_restore_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.sqlite3")
+            t = sqlite3.connect(pre); _conn.backup(t); t.close()
+            olds = sorted(n for n in os.listdir(_BACKUP_DIR) if n.startswith("pre_restore_"))
+            for n in olds[:-5]:
+                os.remove(os.path.join(_BACKUP_DIR, n))
+        except Exception:
+            logging.exception("Не удалось сохранить копию текущей БД перед восстановлением")
+        try:
+            _conn.close()
+        except Exception:
+            pass
+        _conn = None
+    for suf in ("-wal", "-shm"):
+        try:
+            os.remove(DB_PATH + suf)
+        except OSError:
+            pass
+    shutil.copy2(src_path, DB_PATH)
+    _admin_cache.clear()
+    try:
+        _premium_cache.clear()
+    except NameError:
+        pass
+    init_db()
+
+
+_startup_notes = []
+
+
+def _restore_from_local_backup():
+    """Если рабочая БД пустая, а на диске есть нормальный бэкап — поднимаем его."""
+    if not os.path.isdir(_BACKUP_DIR):
+        return None
+    names = sorted((n for n in os.listdir(_BACKUP_DIR) if n.startswith("database_") and n.endswith(".sqlite3")), reverse=True)
+    for n in names:
+        path = os.path.join(_BACKUP_DIR, n)
+        info = _validate_sqlite(path)
+        if info and (info["users"] > 0 or info["games"] > 0):
+            _install_db_file(path)
+            logging.warning("БД была пустой — восстановлена из локального бэкапа %s (%s)", n, info)
+            return n, info
+    return None
+
+
+async def _restore_from_telegram(bot):
+    """Достаёт закреплённый бэкап из приватного чата/канала и поднимает его."""
+    os.makedirs(_BACKUP_DIR, exist_ok=True)
+    for chat_id in _backup_targets():
+        try:
+            chat = await bot.get_chat(chat_id)
+            m = getattr(chat, "pinned_message", None)
+            doc = m.document if m else None
+            if not doc or not (doc.file_name or "").startswith("database_"):
+                continue
+            if doc.file_size and doc.file_size > 20 * 1024 * 1024:
+                logging.error("Закреплённый бэкап больше 20 МБ — бот не может его скачать")
+                continue
+            tmp = os.path.join(_BACKUP_DIR, "incoming_" + os.path.basename(doc.file_name))
+            f = await bot.get_file(doc.file_id)
+            await f.download_to_drive(tmp)
+            raw = _extract_if_gz(tmp)
+            info = _validate_sqlite(raw)
+            if info and (info["users"] > 0 or info["games"] > 0):
+                _install_db_file(raw)
+                logging.warning("БД восстановлена из закреплённого бэкапа в чате %s (%s)", chat_id, info)
+                return doc.file_name, info
+        except Exception:
+            logging.exception("Не удалось восстановить БД из чата %s", chat_id)
+    return None
+
+
+async def _startup_restore_check(application):
+    """Запускается после старта: если БД пуста — пытаемся восстановить из Telegram и сообщаем админу."""
+    try:
+        notes = list(_startup_notes)
+        if _db_is_blank():
+            res = await _restore_from_telegram(application.bot)
+            if res:
+                restore_user_registry()
+                notes.append(f"♻️ БД автоматически восстановлена из бэкапа {res[0]}\n👥 {res[1]['users']} юзеров · 📦 {res[1]['games']} файлов")
+            else:
+                notes.append("⚠️ БД пустая, а бэкап найти не удалось.\nПришли файл бэкапа: /restore")
+        if notes and ADMIN_ID:
+            await application.bot.send_message(ADMIN_ID, "\n\n".join(notes))
+    except Exception:
+        logging.exception("Ошибка проверки/восстановления БД при старте")
+
+
+async def _pin_backup(bot, chat_id, message_id):
+    if chat_id == ADMIN_ID and not _PIN_IN_DM:
+        return
+    try:
+        pins = _state_get().get("pins", {})
+        prev = pins.get(str(chat_id))
+        await bot.pin_chat_message(chat_id, message_id, disable_notification=True)
+        if prev:
+            try:
+                await bot.unpin_chat_message(chat_id, prev)
+            except Exception:
+                pass
+        pins[str(chat_id)] = message_id
+        _state_update(pins=pins)
+    except Exception as e:
+        logging.warning("Не удалось закрепить бэкап в %s: %s", chat_id, e)
+
+
+async def _database_backup_job(context):
+    """Делает копию БД и шлёт её главному админу (+ в BACKUP_CHAT_ID), закрепляя сообщение для авто-восстановления."""
+    targets = _backup_targets()
+    try:
+        lost, n_users, known = _db_looks_lost()
+        if lost:
+            text = (f"⚠️ Бэкап пропущен: в БД {n_users} юзеров, а в прошлый раз было {known}.\n"
+                    f"Хорошие копии не перезаписаны. Если БД слетела — /restore")
+            for chat_id in targets:
+                try:
+                    await context.bot.send_message(chat_id, text)
+                except Exception:
+                    logging.exception("Не удалось отправить предупреждение в %s", chat_id)
+            return
+        backup_path = create_database_backup()
+        send_path = _prepare_for_send(backup_path)
+        caption = (f"🗄 Автобэкап БД\n👥 Юзеров: {n_users}\n"
+                   f"🕒 {datetime.datetime.now().strftime('%d.%m.%Y %H:%M')}")
+        sent = False
+        for chat_id in targets:
+            try:
+                with open(send_path, "rb") as f:
+                    m = await context.bot.send_document(
+                        chat_id, document=f, filename=os.path.basename(send_path), caption=caption)
+                await _pin_backup(context.bot, chat_id, m.message_id)
+                sent = True
+            except Exception:
+                logging.exception("Не удалось отправить бэкап в %s (админ должен нажать /start; бот должен быть админом в канале)", chat_id)
+        if sent:
+            _state_update(last_sent=time.time())
+        if send_path != backup_path:
+            try:
+                os.remove(send_path)
+            except OSError:
+                pass
+    except Exception:
+        logging.exception("Ошибка автоматического бэкапа базы данных")
 
 
 def st(ctx, v=None):
@@ -705,8 +967,14 @@ def get_admin_level(uid):
     _admin_cache[uid] = (level, now)
     return level
 
-def _save_user_registry():
+_registry_last = 0.0
+
+def _save_user_registry(force=False):
     """Сохраняет пользователей отдельно от SQLite, чтобы восстановить их после пересоздания БД."""
+    global _registry_last
+    if not force and time.time() - _registry_last < 60:
+        return  # не переписываем файл на каждое сообщение
+    _registry_last = time.time()
     try:
         rows = db("SELECT user_id, username, first_name, premium, created_at FROM users")
         registry = {}
@@ -893,7 +1161,7 @@ def admin_kb():
         ["📢 Рассылка","📢 Рассылка ПМ"],
         ["📅 Отложенные","💎 Премиум"],
         ["👤 Админы","🛡 Фрод"],
-        ["📦 Экспорт БД"],
+        ["📦 Экспорт БД","🗄 Выгрузить БД"],
     ], resize_keyboard=True)
 
 def cancel_kb():
@@ -1164,6 +1432,17 @@ async def finalize_broadcast_album(ctx, admin_uid, media_group_id):
         reply_markup=broadcast_actions_kb(),
     )
 
+_bc_next = 0.0
+
+async def _bc_throttle():
+    """Общий лимитер рассылки: не больше ~28 сообщений в секунду (лимит Telegram — 30)."""
+    global _bc_next
+    now = time.monotonic()
+    wait = max(0.0, _bc_next - now)
+    _bc_next = max(now, _bc_next) + 1 / 28
+    if wait:
+        await asyncio.sleep(wait)
+
 async def fast_broadcast(ctx, users, payload, markup=None, skip_premium=False, progress_chat_id=None):
     global SEMAPHORE
     if SEMAPHORE is None:
@@ -1178,13 +1457,21 @@ async def fast_broadcast(ctx, users, payload, markup=None, skip_premium=False, p
     async def send_one(uid):
         nonlocal ok, dead, last_report
         async with SEMAPHORE:
-            try:
-                await send_broadcast_payload(ctx, uid, payload, markup)
-                ok += 1
-            except Exception as e:
-                dead += 1
-                logging.warning(f"Broadcast failed uid={uid}: {e}")
-            await asyncio.sleep(0.01)
+            for attempt in range(3):
+                await _bc_throttle()
+                try:
+                    await send_broadcast_payload(ctx, uid, payload, markup)
+                    ok += 1
+                    break
+                except Exception as e:
+                    ra = getattr(e, "retry_after", None)
+                    if ra is not None and attempt < 2:
+                        secs = ra.total_seconds() if hasattr(ra, "total_seconds") else float(ra)
+                        await asyncio.sleep(secs + 1)  # Telegram просит подождать — ждём и повторяем
+                        continue
+                    dead += 1
+                    logging.warning(f"Broadcast failed uid={uid}: {e}")
+                    break
 
             if (ok + dead) % REPORT_EVERY == 0 and (ok + dead) > last_report and progress_chat_id:
                 last_report = ok + dead
@@ -2099,6 +2386,8 @@ async def gc_cb(update, ctx):
     await q.edit_message_text(f"✅ {ctx.user_data['gn']} | {ctx.user_data['gc']}\n\n📎 Файл:")
 
 async def file_rcv(update, ctx):
+    if ctx.user_data.get("restore_wait") and update.effective_user.id == ADMIN_ID:
+        return await restore_upload(update, ctx)
     if not is_admin(update.effective_user.id, 1): return
     if st(ctx) != S_FILE and st(ctx) != S_LAZY: return
     doc = update.message.document
@@ -2170,6 +2459,7 @@ async def df_cb(update, ctx):
     gid = int(q.data[3:])
     g = db("SELECT file_name FROM games WHERE id=?", (gid,))
     if g:
+        safety_snapshot("game")
         db("DELETE FROM games WHERE id=?", (gid,))
         await q.edit_message_text(f"✅ {g[0][0]}")
     else: await q.edit_message_text("❌")
@@ -2252,6 +2542,67 @@ async def export_db(update, ctx):
     await ctx.bot.send_document(update.message.chat_id, document=open(path, "rb"),
         caption=f"📦 Экспорт: {len(users)} юзеров 📦")
     os.remove(path)
+
+async def export_db_file(update, ctx):
+    """Кнопка «🗄 Выгрузить БД»: любой админ получает свежую копию базы прямо сейчас."""
+    uid = update.effective_user.id
+    if not is_admin(uid, 1): return
+    try:
+        lost, n, known = _db_looks_lost()
+        path = create_database_backup()
+        send_path = _prepare_for_send(path)
+        cap = f"🗄 Актуальная копия БД\n👥 Юзеров: {n}"
+        if lost:
+            cap += f"\n⚠️ Раньше было {known} — похоже, БД слетела"
+        with open(send_path, "rb") as f:
+            await ctx.bot.send_document(
+                update.message.chat_id, document=f, filename=os.path.basename(send_path),
+                caption=cap, reply_markup=admin_kb())
+        if send_path != path:
+            try: os.remove(send_path)
+            except OSError: pass
+    except Exception:
+        logging.exception("Ошибка выгрузки БД")
+        await update.message.reply_text("❌ Не удалось выгрузить БД, смотри логи", reply_markup=admin_kb())
+
+
+async def restore_cmd(update, ctx):
+    """/restore — только главный админ: следующий присланный файл станет новой БД."""
+    if update.effective_user.id != ADMIN_ID: return
+    ctx.user_data["restore_wait"] = True
+    await update.message.reply_text(
+        "♻️ Пришли файл бэкапа (database_*.sqlite3, .db или .gz).\n"
+        "Текущая БД перед заменой сохранится в pre_restore_*. Отмена: /cancel")
+
+
+async def restore_upload(update, ctx):
+    ctx.user_data.pop("restore_wait", None)
+    doc = update.message.document
+    try:
+        if doc.file_size and doc.file_size > 20 * 1024 * 1024:
+            return await update.message.reply_text("❌ Файл больше 20 МБ — Telegram не даёт боту его скачать. Сожми в .gz или положи на хост вручную.")
+        os.makedirs(_BACKUP_DIR, exist_ok=True)
+        tmp = os.path.join(_BACKUP_DIR, "incoming_" + os.path.basename(doc.file_name or "upload.db"))
+        f = await ctx.bot.get_file(doc.file_id)
+        await f.download_to_drive(tmp)
+        raw = _extract_if_gz(tmp)
+        info = _validate_sqlite(raw)
+        if not info:
+            return await update.message.reply_text("❌ Файл не похож на целую БД бота (или повреждён)")
+        _install_db_file(raw)
+        restore_user_registry()
+        _state_update(users=info["users"])
+        await update.message.reply_text(
+            f"✅ БД восстановлена\n👥 {info['users']} юзеров · 📦 {info['games']} файлов", reply_markup=admin_kb())
+    except Exception:
+        logging.exception("Ошибка восстановления БД")
+        await update.message.reply_text("❌ Не удалось восстановить, смотри логи")
+    finally:
+        for pth in (locals().get("tmp"), locals().get("raw")):
+            try:
+                if pth and os.path.exists(pth): os.remove(pth)
+            except OSError:
+                pass
 
 # ─── Фрод ─────────────────────────────────────────────────
 
@@ -2836,7 +3187,10 @@ async def dch_cb(update, ctx):
     st(ctx, S_IDLE)
     cid = int(q.data[4:])
     c = db("SELECT title FROM channels WHERE id=?", (cid,))
-    if c: db("DELETE FROM channels WHERE id=?", (cid,)); await q.edit_message_text(f"✅ {c[0][0]}")
+    if c:
+        safety_snapshot("channel")
+        db("DELETE FROM channels WHERE id=?", (cid,))
+        await q.edit_message_text(f"✅ {c[0][0]}")
     else: await q.edit_message_text("❌")
 
 async def ch_details(update, ctx):
@@ -2848,6 +3202,7 @@ async def ch_details(update, ctx):
 
 async def chdet_cb(update, ctx):
     q = update.callback_query; await q.answer()
+    if not is_admin(q.from_user.id, 2): return
     cid = int(q.data[6:])
     c = db("SELECT title,mode,link,subs_required,custom_joins,custom_leaves,custom_emoji,layout FROM channels WHERE id=?", (cid,))
     if not c: return await q.message.reply_text("❌")
@@ -3049,6 +3404,7 @@ async def bcast_prem_start(update, ctx):
 
 async def cancel(update, ctx):
     if not is_admin(update.effective_user.id, 2): return
+    ctx.user_data.pop("restore_wait", None)
     st(ctx, S_IDLE)
     await update.message.reply_text("✅ Отменено", reply_markup=admin_kb())
 
@@ -3382,10 +3738,21 @@ def main():
     if not ADMIN_ID:
         logging.warning("ADMIN_ID=0 — админ-проверки будут падать, укажи ADMIN_ID в .env")
     init_db()
-    restore_user_registry()
-    # Зафиксируем текущее состояние до запуска бота и далее каждые 12 часов.
+    # 1) если БД пустая (контейнер пересобрался) — сначала пробуем поднять локальный бэкап
     try:
-        create_database_backup()
+        if _db_is_blank():
+            res = _restore_from_local_backup()
+            if res:
+                _startup_notes.append(f"♻️ БД была пустой и восстановлена из локального бэкапа {res[0]}\n👥 {res[1]['users']} юзеров · 📦 {res[1]['games']} файлов")
+    except Exception:
+        logging.exception("Ошибка локального восстановления БД")
+    restore_user_registry()
+    # 2) стартовый бэкап (не чаще раза в 10 минут, чтобы цикл перезапусков не забил ротацию)
+    try:
+        newest = max((os.path.getmtime(os.path.join(_BACKUP_DIR, n)) for n in os.listdir(_BACKUP_DIR)
+                      if n.startswith("database_")), default=0) if os.path.isdir(_BACKUP_DIR) else 0
+        if time.time() - newest > 600 and not _db_is_blank():
+            create_database_backup()
     except Exception:
         logging.exception("Не удалось создать стартовый бэкап БД")
     app = Application.builder().token(BOT_TOKEN).build()
@@ -3394,6 +3761,7 @@ def main():
     app.add_handler(CommandHandler("admin", admin_menu))
     app.add_handler(CommandHandler("skip", skip))
     app.add_handler(CommandHandler("cancel", cancel))
+    app.add_handler(CommandHandler("restore", restore_cmd))
     app.add_handler(CommandHandler("history", history_cmd))
 
     app.add_handler(PreCheckoutQueryHandler(pre_checkout_cb))
@@ -3405,7 +3773,7 @@ def main():
         ("📢 Каналы", ch_menu), ("➕ Канал", add_ch), ("🗑 Канал", del_ch_start), ("🔗 Пересоздать ссылки", regen_links),
         ("📊 Стат", stats), ("📊 Моя стат", my_stats), ("📊 Детали", ch_details),
         ("📊 За период", stats_period),
-        ("📢 Рассылка", bcast_start), ("👤 Админы", admins_start), ("🛡 Фрод", fraud_list), ("📦 Экспорт БД", export_db),
+        ("📢 Рассылка", bcast_start), ("👤 Админы", admins_start), ("🛡 Фрод", fraud_list), ("📦 Экспорт БД", export_db), ("🗄 Выгрузить БД", export_db_file),
         ("💎 Премиум", prem_start), ("📢 Рассылка ПМ", bcast_prem_start),
         ("📅 Отложенные", scheduled_list_handler),
         ("➕ Категорию", add_cat), ("📁 Категории", cats_menu),
@@ -3440,7 +3808,9 @@ def main():
     jq = app.job_queue
     if jq is not None:
         jq.run_repeating(check_members, interval=60, first=10)
-        jq.run_repeating(lambda ctx: FLOOD.cleanup_async(), interval=300, first=60)
+        async def _flood_cleanup(ctx):
+            FLOOD.cleanup()
+        jq.run_repeating(_flood_cleanup, interval=300, first=60)
         # отложенные — проверка каждые 30с
         async def _scheduled_tick(ctx):
             try:
@@ -3448,9 +3818,10 @@ def main():
             except Exception as e:
                 logging.warning(f"scheduled_tick: {e}")
         jq.run_repeating(_scheduled_tick, interval=30, first=20)
-        jq.run_repeating(_database_backup_job, interval=_BACKUP_INTERVAL, first=_BACKUP_INTERVAL)
+        jq.run_repeating(_database_backup_job, interval=_BACKUP_INTERVAL, first=_first_backup_delay())
 
         async def _post_init_reschedule(application):
+            await _startup_restore_check(application)
             try:
                 await reschedule_pending_broadcasts(application)
             except Exception as e:
@@ -3471,7 +3842,7 @@ def main():
                     logging.warning(f"scheduler scheduled_due: {e}")
                 FLOOD.cleanup()
                 # Бэкап каждые 12 часов даже если JobQueue недоступен.
-                last_backup = getattr(_fallback_scheduler, "_last_backup", time.time())
+                last_backup = getattr(_fallback_scheduler, "_last_backup", float(_state_get().get("last_sent", 0) or 0) or time.time())
                 if time.time() - last_backup >= _BACKUP_INTERVAL:
                     try:
                         await _database_backup_job(_types.SimpleNamespace(bot=app.bot))
@@ -3481,6 +3852,7 @@ def main():
                 await asyncio.sleep(30)
 
         async def _post_init(application):
+            await _startup_restore_check(application)
             application.create_task(_fallback_scheduler())
             try:
                 await reschedule_pending_broadcasts(application)
